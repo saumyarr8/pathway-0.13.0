@@ -1,6 +1,5 @@
 // Copyright © 2024 Pathway
 
-use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -8,6 +7,15 @@ use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::Xxh3 as Hasher;
 
 use crate::engine::value::HashInto;
+
+cfg_if::cfg_if! {
+    if #[cfg(unix)] {
+        use std::os::unix::ffi::OsStrExt;
+    } else if #[cfg(windows)] {
+        #[allow(unused_imports)] // Only used in Windows-specific code path
+        use std::os::windows::ffi::OsStrExt;
+    }
+}
 
 #[allow(clippy::module_name_repetitions)]
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, Ord, PartialOrd)]
@@ -53,7 +61,15 @@ impl HashInto for OffsetValue {
             OffsetValue::FilePosition {
                 path, bytes_offset, ..
             } => {
-                hasher.update(path.as_os_str().as_bytes());
+                cfg_if::cfg_if! {
+                    if #[cfg(unix)] {
+                        hasher.update(path.as_os_str().as_bytes());
+                    } else if #[cfg(windows)] {
+                        // On Windows, convert OsStr to bytes via UTF-8 lossy conversion
+                        let path_string = path.as_os_str().to_string_lossy();
+                        hasher.update(path_string.as_bytes());
+                    }
+                }
                 bytes_offset.hash_into(hasher);
             }
             OffsetValue::S3ObjectPosition {

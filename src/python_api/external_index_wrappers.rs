@@ -11,7 +11,8 @@ use crate::engine::external_index_wrappers::{ExternalIndexData, ExternalIndexQue
 use crate::external_integration::tantivy_integration::TantivyIndexFactory;
 use crate::external_integration::usearch_integration::{USearchKNNIndexFactory, USearchMetricKind};
 use crate::external_integration::ExternalIndexFactory;
-use crate::{engine::ColumnPath, python_api::Table};
+use crate::engine::ColumnPath;
+use crate::python_api::Table;
 
 #[derive(Clone)]
 #[pyclass(module = "pathway.engine", frozen, name = "ExternalIndexFactory")]

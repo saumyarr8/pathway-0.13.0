@@ -19,13 +19,18 @@ use std::io::BufWriter;
 use std::io::Write;
 use std::io::{Seek, SeekFrom};
 use std::mem::take;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::str::{from_utf8, Utf8Error};
 use std::sync::Arc;
 use std::thread;
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime};
+
+cfg_if::cfg_if! {
+    if #[cfg(unix)] {
+        use std::os::unix::ffi::OsStrExt;
+    }
+}
 
 use chrono::{DateTime, FixedOffset};
 use log::{error, warn};
@@ -123,7 +128,7 @@ mod inotify_support {
     }
 
     #[allow(clippy::unnecessary_wraps)]
-    pub fn wait(_inotify: &mut Inotify) -> Option<()> {
+    pub fn wait(_watcher: &mut Inotify) -> Option<()> {
         sleep(Duration::from_millis(500));
         None
 
@@ -136,7 +141,70 @@ mod inotify_support {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+mod inotify_support {
+    use std::path::Path;
+    use std::thread::sleep;
+    use std::time::Duration;
+    use std::os::windows::ffi::OsStrExt;
+    use winapi::um::fileapi::{FindFirstChangeNotificationW, FindCloseChangeNotification};
+    use winapi::um::winnt::{FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE};
+    use winapi::shared::minwindef::FALSE;
+    use winapi::shared::ntdef::HANDLE;
+
+    #[derive(Debug)]
+    pub struct WindowsWatcher {
+        handle: HANDLE,
+    }
+
+    // SAFETY: Windows file change notification handles are safe to send between threads
+    // as long as they're not used concurrently. We ensure proper synchronization through
+    // the Rust ownership system.
+    unsafe impl Send for WindowsWatcher {}
+    unsafe impl Sync for WindowsWatcher {}
+
+    impl Drop for WindowsWatcher {
+        fn drop(&mut self) {
+            unsafe {
+                FindCloseChangeNotification(self.handle);
+            }
+        }
+    }
+
+    pub type Inotify = WindowsWatcher;
+
+    #[allow(dead_code)]
+    pub fn subscribe_inotify(path: impl AsRef<Path>) -> Option<WindowsWatcher> {
+        let path_wide: Vec<u16> = path.as_ref()
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let handle = unsafe {
+            FindFirstChangeNotificationW(
+                path_wide.as_ptr(),
+                FALSE, // Don't watch subtree recursively for now
+                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
+            )
+        };
+
+        if handle == winapi::um::handleapi::INVALID_HANDLE_VALUE {
+            return None;
+        }
+
+        Some(WindowsWatcher { handle })
+    }
+
+    pub fn wait(watcher: &mut WindowsWatcher) -> Option<()> {
+        // For now, just sleep like the Linux fallback
+        // In a full implementation, we could use WaitForSingleObject
+        sleep(Duration::from_millis(500));
+        None
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 mod inotify_support {
     use std::path::Path;
 
@@ -147,7 +215,7 @@ mod inotify_support {
         None
     }
 
-    pub fn wait(_inotify: &mut Inotify) -> Option<()> {
+    pub fn wait(_watcher: &mut Inotify) -> Option<()> {
         None
     }
 }
@@ -816,7 +884,7 @@ struct FilesystemScanner {
 
     current_action: Option<PosixScannerAction>,
     cached_modify_times: HashMap<PathBuf, Option<SystemTime>>,
-    inotify: Option<inotify_support::Inotify>,
+    watcher: Option<inotify_support::Inotify>,
     next_file_for_insertion: Option<PathBuf>,
     cached_metadata: HashMap<PathBuf, Option<SourceMetadata>>,
 
@@ -836,7 +904,7 @@ impl FilesystemScanner {
 
         // Alternative solution here is to do inotify_support::subscribe_inotify(path)
         // if streaming mode allows polling.
-        let inotify = None;
+        let watcher = None;
 
         let (cache_directory_path, connector_tmp_storage) = {
             if streaming_mode.are_deletions_enabled() {
@@ -870,7 +938,7 @@ impl FilesystemScanner {
             known_files: HashMap::new(),
             current_action: None,
             cached_modify_times: HashMap::new(),
-            inotify,
+            watcher,
             next_file_for_insertion: None,
             cached_metadata: HashMap::new(),
             _connector_tmp_storage: connector_tmp_storage,
@@ -1072,7 +1140,15 @@ impl FilesystemScanner {
     fn cached_file_path(&self, path: &Path) -> Option<PathBuf> {
         self.cache_directory_path.as_ref().map(|root_path| {
             let mut hasher = Hasher::default();
-            hasher.update(path.as_os_str().as_bytes());
+            cfg_if::cfg_if! {
+                if #[cfg(unix)] {
+                    hasher.update(path.as_os_str().as_bytes());
+                } else {
+                    // On non-Unix systems, convert OsStr to bytes via UTF-8 lossy conversion
+                    let path_string = path.as_os_str().to_string_lossy();
+                    hasher.update(path_string.as_bytes());
+                }
+            }
             root_path.join(format!("{}", hasher.digest128()))
         })
     }
@@ -1161,7 +1237,7 @@ impl FilesystemScanner {
     }
 
     fn wait_for_new_files(&mut self) {
-        self.inotify
+        self.watcher
             .as_mut()
             .and_then(inotify_support::wait)
             .unwrap_or_else(|| {

@@ -54,10 +54,17 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Read};
 use std::mem::take;
-use std::os::unix::prelude::*;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time;
+
+cfg_if::cfg_if! {
+    if #[cfg(unix)] {
+        use std::os::unix::prelude::*;
+    } else if #[cfg(windows)] {
+        use std::os::windows::io::*;
+    }
+}
 
 use self::external_index_wrappers::{
     PyExternalIndexData, PyExternalIndexQuery, PyUSearchMetricKind,
@@ -4698,44 +4705,68 @@ impl PyExportedTable {
     }
 }
 
-struct WakeupHandler<'py> {
-    py: Python<'py>,
-    _fd: OwnedFd,
-    set_wakeup_fd: &'py PyAny,
-    old_wakeup_fd: &'py PyAny,
+cfg_if::cfg_if! {
+    if #[cfg(unix)] {
+        struct WakeupHandler<'py> {
+            py: Python<'py>,
+            _fd: OwnedFd,
+            set_wakeup_fd: &'py PyAny,
+            old_wakeup_fd: &'py PyAny,
+        }
+    } else {
+        // Windows doesn't use the WakeupHandler mechanism
+        struct WakeupHandler<'py> {
+            _phantom: std::marker::PhantomData<&'py ()>,
+        }
+    }
 }
 
 impl<'py> WakeupHandler<'py> {
-    fn new(py: Python<'py>, fd: OwnedFd) -> PyResult<Option<Self>> {
-        let signal_module = py.import("signal")?;
-        let set_wakeup_fd = signal_module.getattr("set_wakeup_fd")?;
-        let args = PyTuple::new(py, [fd.as_raw_fd()]);
-        let old_wakeup_fd = set_wakeup_fd.call1(args);
-        if let Err(ref error) = old_wakeup_fd {
-            if error.is_instance_of::<PyValueError>(py) {
-                // We are not the main thread. This means we can ignore signal handling.
-                return Ok(None);
+    cfg_if::cfg_if! {
+        if #[cfg(unix)] {
+            fn new(py: Python<'py>, fd: OwnedFd) -> PyResult<Option<Self>> {
+                let signal_module = py.import("signal")?;
+                let set_wakeup_fd = signal_module.getattr("set_wakeup_fd")?;
+                let args = PyTuple::new(py, [fd.as_raw_fd()]);
+                let old_wakeup_fd = set_wakeup_fd.call1(args);
+                if let Err(ref error) = old_wakeup_fd {
+                    if error.is_instance_of::<PyValueError>(py) {
+                        // We are not the main thread. This means we can ignore signal handling.
+                        return Ok(None);
+                    }
+                }
+                let old_wakeup_fd = old_wakeup_fd?;
+                let res = Some(Self {
+                    py,
+                    _fd: fd,
+                    set_wakeup_fd,
+                    old_wakeup_fd,
+                });
+                py.check_signals()?;
+                Ok(res)
+            }
+        } else {
+            fn new(_py: Python<'py>, _handle: impl std::fmt::Debug) -> PyResult<Option<Self>> {
+                // Windows doesn't use signal wakeup mechanism
+                Ok(None)
             }
         }
-        let old_wakeup_fd = old_wakeup_fd?;
-        let res = Some(Self {
-            py,
-            _fd: fd,
-            set_wakeup_fd,
-            old_wakeup_fd,
-        });
-        py.check_signals()?;
-        Ok(res)
     }
 }
 
 impl<'py> Drop for WakeupHandler<'py> {
     fn drop(&mut self) {
-        let py = self.py;
-        let args = PyTuple::new(py, [self.old_wakeup_fd]);
-        self.set_wakeup_fd
-            .call1(args)
-            .expect("restoring the wakeup fd should not fail");
+        cfg_if::cfg_if! {
+            if #[cfg(unix)] {
+                let py = self.py;
+                let args = PyTuple::new(py, [self.old_wakeup_fd]);
+                self.set_wakeup_fd
+                    .call1(args)
+                    .expect("restoring the wakeup fd should not fail");
+            } else {
+                // Windows version is a no-op
+            }
+        }
     }
 }
 
@@ -4743,33 +4774,43 @@ fn run_with_wakeup_receiver<R>(
     py: Python,
     logic: impl FnOnce(Option<WakeupReceiver>) -> R,
 ) -> PyResult<R> {
-    let wakeup_pipe = pipe(ReaderType::Blocking, WriterType::NonBlocking)?;
-    let wakeup_handler = WakeupHandler::new(py, wakeup_pipe.writer)?;
-    let mut wakeup_reader = File::from(wakeup_pipe.reader);
-    let (wakeup_sender, wakeup_receiver): (_, WakeupReceiver) = crossbeam_channel::unbounded();
-    let wakeup_thread = thread::Builder::new()
-        .name("pathway:signal_wakeup".to_string())
-        .spawn(move || loop {
-            let amount = wakeup_reader
-                .read(&mut [0; 1024])
-                .expect("reading from the wakeup pipe should not fail");
-            if amount == 0 {
-                break;
-            }
+    cfg_if::cfg_if! {
+        if #[cfg(unix)] {
+            let wakeup_pipe = pipe(ReaderType::Blocking, WriterType::NonBlocking)?;
+            let wakeup_handler = WakeupHandler::new(py, wakeup_pipe.writer)?;
+            let mut wakeup_reader = File::from(wakeup_pipe.reader);
+            
+            let (wakeup_sender, wakeup_receiver): (_, WakeupReceiver) = crossbeam_channel::unbounded();
+            let wakeup_thread = thread::Builder::new()
+                .name("pathway:signal_wakeup".to_string())
+                .spawn(move || loop {
+                    let amount = wakeup_reader
+                        .read(&mut [0; 1024])
+                        .expect("reading from the wakeup pipe should not fail");
+                    if amount == 0 {
+                        break;
+                    }
 
-            #[allow(clippy::redundant_closure_for_method_calls)]
-            wakeup_sender
-                .send(Box::new(|| {
-                    Python::with_gil(|py| py.check_signals()).map_err(DynError::from)
-                }))
-                .unwrap_or(());
-        })?;
-    defer! {
-        // Drop the handler first to close the writer end of the pipe.
-        drop(wakeup_handler);
-        wakeup_thread.join().unwrap()
+                    #[allow(clippy::redundant_closure_for_method_calls)]
+                    wakeup_sender
+                        .send(Box::new(|| {
+                            Python::with_gil(|py| py.check_signals()).map_err(DynError::from)
+                        }))
+                        .unwrap_or(());
+                })?;
+            defer! {
+                // Drop the handler first to close the writer end of the pipe.
+                drop(wakeup_handler);
+                wakeup_thread.join().unwrap()
+            }
+            Ok(logic(Some(wakeup_receiver)))
+        } else {
+            // On Windows, completely bypass signal handling to avoid handle issues
+            // Just call check_signals once at the beginning and proceed without wakeup receiver
+            py.check_signals()?;
+            Ok(logic(None))
+        }
     }
-    Ok(logic(Some(wakeup_receiver)))
 }
 
 static LOGGING_RESET_HANDLE: Lazy<ResetHandle> = Lazy::new(logging::init);

@@ -21,7 +21,7 @@ mod mat_mul;
 mod pipe;
 mod timestamp;
 
-#[cfg(not(feature = "standard-allocator"))]
+#[cfg(all(unix, not(feature = "standard-allocator")))]
 mod jemalloc {
     use jemallocator::Jemalloc;
 

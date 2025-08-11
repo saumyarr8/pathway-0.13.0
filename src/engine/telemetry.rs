@@ -9,10 +9,21 @@ use crate::env::parse_env_var;
 use arc_swap::ArcSwapOption;
 use itertools::Itertools;
 use log::{debug, info};
-use nix::sys::{
-    resource::{getrusage, UsageWho},
-    time::TimeValLike,
-};
+
+cfg_if::cfg_if! {
+    if #[cfg(unix)] {
+        use nix::sys::{
+            resource::{getrusage, UsageWho},
+            time::TimeValLike,
+        };
+    } else if #[cfg(windows)] {
+        use std::mem;
+        use winapi::um::processthreadsapi::{GetCurrentProcess, GetProcessTimes};
+        use winapi::um::psapi::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use winapi::shared::minwindef::{FILETIME, DWORD};
+    }
+}
+
 use opentelemetry::metrics::Unit;
 use opentelemetry::{global, Key};
 use opentelemetry_otlp::{Protocol, WithExportConfig};
@@ -152,6 +163,83 @@ fn root_trace_id(trace_parent: Option<&str>) -> Option<&str> {
 
 fn deduplicate(input: Vec<Option<String>>) -> Vec<String> {
     input.into_iter().flatten().sorted().dedup().collect()
+}
+
+#[cfg(unix)]
+struct ResourceUsage {
+    user_time_seconds: i64,
+    system_time_seconds: i64,
+}
+
+#[cfg(unix)]
+fn get_process_cpu_times() -> std::io::Result<ResourceUsage> {
+    let usage = getrusage(UsageWho::RUSAGE_SELF)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    
+    Ok(ResourceUsage {
+        user_time_seconds: usage.user_time().num_seconds(),
+        system_time_seconds: usage.system_time().num_seconds(),
+    })
+}
+
+#[cfg(windows)]
+struct ResourceUsage {
+    user_time_seconds: i64,
+    system_time_seconds: i64,
+}
+
+#[cfg(windows)]
+fn filetime_to_seconds(ft: &FILETIME) -> i64 {
+    // FILETIME is in 100-nanosecond intervals since January 1, 1601
+    let time = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+    (time / 10_000_000) as i64 // Convert to seconds
+}
+
+#[cfg(windows)]
+fn get_process_cpu_times() -> std::io::Result<ResourceUsage> {
+    let mut creation_time = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut exit_time = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut kernel_time = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut user_time = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    
+    let result = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut creation_time,
+            &mut exit_time,
+            &mut kernel_time,
+            &mut user_time,
+        )
+    };
+    
+    if result == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    
+    Ok(ResourceUsage {
+        user_time_seconds: filetime_to_seconds(&user_time),
+        system_time_seconds: filetime_to_seconds(&kernel_time),
+    })
+}
+
+#[cfg(windows)]
+fn get_process_memory_usage() -> std::io::Result<u64> {
+    let mut mem_counters: PROCESS_MEMORY_COUNTERS = unsafe { mem::zeroed() };
+    mem_counters.cb = mem::size_of::<PROCESS_MEMORY_COUNTERS>() as DWORD;
+    
+    let result = unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut mem_counters,
+            mem::size_of::<PROCESS_MEMORY_COUNTERS>() as DWORD,
+        )
+    };
+    
+    if result == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    
+    Ok(mem_counters.WorkingSetSize as u64)
 }
 
 #[derive(Clone, Debug)]
@@ -354,19 +442,29 @@ fn register_sys_metrics() {
                 cpu_system_time_gauge.as_any(),
             ],
             move |observer| {
-                let mut sys: System = System::new();
-                let usage = getrusage(UsageWho::RUSAGE_SELF).expect("Failed to call getrusage");
-                sys.refresh_process(pid);
-
-                if let Some(process) = sys.process(pid) {
-                    observer.observe_u64(&memory_usage_gauge, process.memory(), &[]);
+                cfg_if::cfg_if! {
+                    if #[cfg(unix)] {
+                        let mut sys: System = System::new();
+                        if let Ok(cpu_times) = get_process_cpu_times() {
+                            observer.observe_i64(&cpu_user_time_gauge, cpu_times.user_time_seconds, &[]);
+                            observer.observe_i64(&cpu_system_time_gauge, cpu_times.system_time_seconds, &[]);
+                        }
+                        
+                        sys.refresh_process(pid);
+                        if let Some(process) = sys.process(pid) {
+                            observer.observe_u64(&memory_usage_gauge, process.memory(), &[]);
+                        }
+                    } else if #[cfg(windows)] {
+                        if let Ok(cpu_times) = get_process_cpu_times() {
+                            observer.observe_i64(&cpu_user_time_gauge, cpu_times.user_time_seconds, &[]);
+                            observer.observe_i64(&cpu_system_time_gauge, cpu_times.system_time_seconds, &[]);
+                        }
+                        
+                        if let Ok(memory_usage) = get_process_memory_usage() {
+                            observer.observe_u64(&memory_usage_gauge, memory_usage, &[]);
+                        }
+                    }
                 }
-                observer.observe_i64(&cpu_user_time_gauge, usage.user_time().num_seconds(), &[]);
-                observer.observe_i64(
-                    &cpu_system_time_gauge,
-                    usage.system_time().num_seconds(),
-                    &[],
-                );
             },
         )
         .expect("Initializing meter callback should not fail");

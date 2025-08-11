@@ -1,0 +1,10 @@
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+rustflags = [
+    "-C", "link-arg=/STACK:8388608",  # Increase stack size
+    "-C", "link-arg=/ignore:4099",    # Ignore missing PDB warnings
+]
+
+[build]
+# Use LLD linker for faster linking and to avoid MSVC linker issues
+target-dir = "target"

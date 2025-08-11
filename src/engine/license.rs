@@ -2,11 +2,38 @@ use std::collections::HashMap;
 
 use cached::proc_macro::cached;
 use log::info;
-use nix::sys::resource::Resource;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
+
+cfg_if::cfg_if! {
+    if #[cfg(unix)] {
+        use nix::sys::resource::Resource;
+    } else if #[cfg(windows)] {
+        // Windows resource types - we'll define our own enum to match Unix Resource
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[allow(non_camel_case_types)] // Keep Unix-style naming for compatibility
+        pub enum Resource {
+            RLIMIT_AS,          // Address space limit
+            RLIMIT_CORE,        // Core file size limit
+            RLIMIT_CPU,         // CPU time limit
+            RLIMIT_DATA,        // Data segment size limit
+            RLIMIT_FSIZE,       // File size limit
+            RLIMIT_LOCKS,       // File locks limit
+            RLIMIT_MEMLOCK,     // Locked memory limit
+            RLIMIT_MSGQUEUE,    // Message queue limit
+            RLIMIT_NICE,        // Nice value limit
+            RLIMIT_NOFILE,      // File descriptor limit
+            RLIMIT_NPROC,       // Process limit
+            RLIMIT_RSS,         // Resident set size limit
+            RLIMIT_RTPRIO,      // Real-time priority limit
+            RLIMIT_RTTIME,      // Real-time CPU time limit
+            RLIMIT_SIGPENDING,  // Pending signals limit
+            RLIMIT_STACK,       // Stack size limit
+        }
+    }
+}
 
 const PATHWAY_LICENSE_SERVER: &str = "https://license.pathway.com";
 
